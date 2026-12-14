@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Canlı sweat deneme prototipi</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#111;color:#eee;font:15px/1.4 -apple-system,system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;min-height:100vh}
+#stage{position:relative;width:min(100vw,960px,calc((100vh - 70px)*4/3));aspect-ratio:4/3;background:#000}
+canvas{width:100%;height:100%;display:block}
+#msg{position:absolute;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:12px;text-align:center;padding:20px;background:#000c}
+button{font:inherit;padding:12px 22px;border:0;border-radius:10px;background:#00a862;color:#fff;cursor:pointer}
+#bar{width:min(100vw,960px);display:flex;flex-wrap:wrap;gap:12px;align-items:center;padding:12px}
+.sw{display:inline-block;margin-right:6px;vertical-align:middle;width:34px;height:34px;border-radius:50%;border:2px solid #444;cursor:pointer}
+.sw.on{border-color:#fff}
+input[type=text]{font:inherit;padding:8px;border-radius:8px;border:1px solid #444;background:#222;color:#eee;width:140px}
+label{display:flex;align-items:center;gap:6px}
+#fps{position:absolute;left:8px;top:8px;padding:4px 8px;border-radius:6px;background:#000a;font:13px/1.3 ui-monospace,monospace;font-variant-numeric:tabular-nums}
+</style>
+</head>
+<body>
+<div id="stage">
+  <canvas id="cv" width="640" height="480"></canvas>
+  <span id="fps">başlatılıyor…</span>
+  <div id="msg"><div id="mtxt">Kamerayı açınca sweat üzerine giydirilecek.<br>Telefonu/laptopu 1–1,5 m uzağa koy, belin görünsün.</div><button id="start">Kamerayı başlat</button></div>
+</div>
+<div id="bar">
+  <span id="sws"></span>
+  <input type="text" id="txt" value="X SWEAT" maxlength="14" aria-label="Baskı yazısı">
+  <label>Logo <input type="file" id="logo" accept="image/*"></label>
+  <label>Bolluk <input type="range" id="loose" min="0.9" max="1.35" step="0.01" value="1.08"></label>
+  <label><input type="checkbox" id="dbg"> İskelet</label>
+  <label><input type="checkbox" id="cpu"> CPU modu</label>
+  <label><input type="checkbox" id="off"> Takip kapalı</label>
+</div>
+<script>window.dbg=(...a)=>console.debug(...a);</script>
+<script type="module">
+import {PoseLandmarker,FilesetResolver} from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs";
+const $=id=>document.getElementById(id);
+const cv=$('cv'),ctx=cv.getContext('2d'),W=640,H=480;
+const video=document.createElement('video');video.playsInline=true;video.muted=true;video.autoplay=true;
+video.style.cssText='position:fixed;left:0;top:0;width:2px;height:2px;opacity:.01;pointer-events:none';document.body.appendChild(video);
+let stallT=0,camFrames=0,camVT=-1,lastCamT=0,restarting=false;
+async function camStart(){restarting=true;try{if(video.srcObject)video.srcObject.getTracks().forEach(t=>t.stop());video.srcObject=await navigator.mediaDevices.getUserMedia({video:{facingMode:'user',width:640,height:480},audio:false});await video.play()}catch(e){console.error(e)}lastCamT=performance.now();restarting=false}
+const COLORS=['#1d1d1f','#e8e4dc','#2f4a7a','#8a1c2b','#4f6b3a','#c9a227','#9aa0a6'];
+let color=COLORS[0],logoImg=null;
+$('sws').innerHTML=COLORS.map((c,i)=>`<span class="sw${i?'':' on'}" data-c="${c}" style="background:${c}"></span>`).join('');
+$('sws').onclick=e=>{const c=e.target.dataset.c;if(!c)return;color=c;document.querySelectorAll('.sw').forEach(s=>s.classList.toggle('on',s.dataset.c===c));buildTex()};
+$('txt').oninput=()=>buildTex();
+$('logo').onchange=e=>{const f=e.target.files[0];if(!f)return;const im=new Image();im.onload=()=>{logoImg=im;buildTex()};im.src=URL.createObjectURL(f)};
+
+// ---------- textures ----------
+const TW=512,TH=640,body=document.createElement('canvas'),sleeve=document.createElement('canvas');
+body.width=TW;body.height=TH;sleeve.width=128;sleeve.height=512;
+function shade(hex,a){const n=parseInt(hex.slice(1),16);let r=n>>16,g=n>>8&255,b=n&255;const f=v=>Math.max(0,Math.min(255,Math.round(a<0?v*(1+a):v+(255-v)*a)));return`rgb(${f(r)},${f(g)},${f(b)})`}
+function noise(c,w,h){c.save();c.globalAlpha=.05;for(let i=0;i<w*h/40;i++){c.fillStyle=Math.random()<.5?'#000':'#fff';c.fillRect(Math.random()*w,Math.random()*h,1.5,1.5)}c.restore()}
+function buildTex(){
+  const c=body.getContext('2d');c.clearRect(0,0,TW,TH);
+  c.save();c.beginPath();
+  c.moveTo(0,TH*.07);c.lineTo(TW*.34,0);c.quadraticCurveTo(TW*.5,TH*.11,TW*.66,0);c.lineTo(TW,TH*.07);
+  c.lineTo(TW*.985,TH);c.lineTo(TW*.015,TH);c.closePath();c.clip();
+  c.fillStyle=color;c.fillRect(0,0,TW,TH);
+  let g=c.createLinearGradient(0,0,TW,0);g.addColorStop(0,'rgba(0,0,0,.35)');g.addColorStop(.18,'rgba(0,0,0,0)');g.addColorStop(.82,'rgba(0,0,0,0)');g.addColorStop(1,'rgba(0,0,0,.35)');c.fillStyle=g;c.fillRect(0,0,TW,TH);
+  g=c.createLinearGradient(0,0,0,TH);g.addColorStop(0,'rgba(255,255,255,.08)');g.addColorStop(1,'rgba(0,0,0,.18)');c.fillStyle=g;c.fillRect(0,0,TW,TH);
+  // hem rib
+  c.fillStyle=shade(color,-.12);c.fillRect(0,TH*.91,TW,TH*.09);
+  c.strokeStyle='rgba(0,0,0,.18)';c.lineWidth=2;for(let x=4;x<TW;x+=9){c.beginPath();c.moveTo(x,TH*.91);c.lineTo(x,TH);c.stroke()}
+  // collar rib
+  c.lineWidth=22;c.strokeStyle=shade(color,-.15);c.beginPath();c.moveTo(TW*.33,0);c.quadraticCurveTo(TW*.5,TH*.12,TW*.67,0);c.stroke();
+  noise(c,TW,TH);
+  // print
+  const dark=parseInt(color.slice(1),16)<0x777777;
+  if(logoImg){const s=Math.min(TW*.42/logoImg.width,TH*.24/logoImg.height);c.drawImage(logoImg,TW/2-logoImg.width*s/2,TH*.33-logoImg.height*s/2,logoImg.width*s,logoImg.height*s)}
+  else{const t=$('txt').value.trim();if(t){c.fillStyle=dark?'#f2f2f2':'#1a1a1a';c.textAlign='center';c.textBaseline='middle';let fs=86;c.font=`800 ${fs}px Impact,Arial Black,sans-serif`;while(c.measureText(t).width>TW*.66&&fs>20){fs-=4;c.font=`800 ${fs}px Impact,Arial Black,sans-serif`}c.globalAlpha=.92;c.fillText(t,TW/2,TH*.33)}}
+  c.restore();
+  // sleeve
+  const s=sleeve.getContext('2d'),sw=128,sh=512;s.fillStyle=color;s.fillRect(0,0,sw,sh);
+  g=s.createLinearGradient(0,0,sw,0);g.addColorStop(0,'rgba(0,0,0,.4)');g.addColorStop(.35,'rgba(255,255,255,.06)');g.addColorStop(.65,'rgba(0,0,0,0)');g.addColorStop(1,'rgba(0,0,0,.4)');s.fillStyle=g;s.fillRect(0,0,sw,sh);
+  s.fillStyle=shade(color,-.12);s.fillRect(0,sh*.9,sw,sh*.1);s.strokeStyle='rgba(0,0,0,.18)';s.lineWidth=2;for(let x=3;x<sw;x+=8){s.beginPath();s.moveTo(x,sh*.9);s.lineTo(x,sh);s.stroke()}
+  noise(s,sw,sh);
+}
+buildTex();
+
+// ---------- textured triangle ----------
+function tri(img,p0,p1,p2,t0,t1,t2){
+  const cx=(p0[0]+p1[0]+p2[0])/3,cy=(p0[1]+p1[1]+p2[1])/3,ex=p=>{const dx=p[0]-cx,dy=p[1]-cy,l=Math.hypot(dx,dy)||1;return[p[0]+dx/l*.8,p[1]+dy/l*.8]};
+  const a=ex(p0),b=ex(p1),d=ex(p2);
+  ctx.save();ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(b[0],b[1]);ctx.lineTo(d[0],d[1]);ctx.closePath();ctx.clip();
+  const [u0,v0]=t0,[u1,v1]=t1,[u2,v2]=t2,den=(u1-u0)*(v2-v0)-(u2-u0)*(v1-v0);if(!den){ctx.restore();return}
+  const m11=((p1[0]-p0[0])*(v2-v0)-(p2[0]-p0[0])*(v1-v0))/den,m12=((p1[1]-p0[1])*(v2-v0)-(p2[1]-p0[1])*(v1-v0))/den,
+        m21=((p2[0]-p0[0])*(u1-u0)-(p1[0]-p0[0])*(u2-u0))/den,m22=((p2[1]-p0[1])*(u1-u0)-(p1[1]-p0[1])*(u2-u0))/den;
+  ctx.transform(m11,m12,m21,m22,p0[0]-m11*u0-m21*v0,p0[1]-m12*u0-m22*v0);
+  const sx=Math.max(0,Math.min(u0,u1,u2)-2|0),sy=Math.max(0,Math.min(v0,v1,v2)-2|0),ex2=Math.min(img.width,Math.max(u0,u1,u2)+2|0),ey=Math.min(img.height,Math.max(v0,v1,v2)+2|0);
+  if(ex2>sx&&ey>sy)ctx.drawImage(img,sx,sy,ex2-sx,ey-sy,sx,sy,ex2-sx,ey-sy);ctx.restore();
+}
+const lerp=(a,b,t)=>[a[0]+(b[0]-a[0])*t,a[1]+(b[1]-a[1])*t];
+function quadMesh(img,TL,TR,BR,BL,u0,v0,u1,v1,n=6,bulge=0){
+  const iw=img.width,ih=img.height,P=(i,j)=>{const s=i/n,t=j/n;let p=lerp(lerp(TL,TR,s),lerp(BL,BR,s),t);if(bulge){const k=Math.sin(Math.PI*s)*bulge*(1-Math.abs(t-.45));const c=lerp(lerp(TL,TR,.5),lerp(BL,BR,.5),t);p=[p[0]+(p[0]-c[0])*k,p[1]]}return p},
+        T=(i,j)=>[(u0+(u1-u0)*i/n)*iw,(v0+(v1-v0)*j/n)*ih];
+  for(let i=0;i<n;i++)for(let j=0;j<n;j++){tri(img,P(i,j),P(i+1,j),P(i+1,j+1),T(i,j),T(i+1,j),T(i+1,j+1));tri(img,P(i,j),P(i+1,j+1),P(i,j+1),T(i,j),T(i+1,j+1),T(i,j+1))}
+}
+
+// ---------- One Euro filter ----------
+class OE{constructor(mc=1.2,b=.9,dc=1){this.mc=mc;this.b=b;this.dc=dc;this.x=null;this.dx=0;this.t=0}
+  a(c,dt){const r=2*Math.PI*c*dt;return r/(r+1)}
+  f(x,t){if(this.x===null){this.x=x;this.t=t;return x}const dt=Math.max(1e-3,(t-this.t)/1000);this.t=t;const dx=(x-this.x)/dt;this.dx+=this.a(this.dc,dt)*(dx-this.dx);const c=this.mc+this.b*Math.abs(this.dx);this.x+=this.a(c,dt)*(x-this.x);return this.x}}
+const IDS=[11,12,13,14,15,16,23,24],filt={};IDS.forEach(i=>filt[i]=[new OE(),new OE()]);
+let last=null,lastT=0;
+
+// ---------- draw ----------
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1]],add=(a,b)=>[a[0]+b[0],a[1]+b[1]],mul=(a,k)=>[a[0]*k,a[1]*k],len=a=>Math.hypot(a[0],a[1]),nrm=a=>{const l=len(a)||1;return[a[0]/l,a[1]/l]};
+function arm(S,E,Wr,w){
+  const d1=nrm(sub(E,S)),n1=[-d1[1],d1[0]],d2=nrm(sub(Wr,E)),n2=[-d2[1],d2[0]],nE=nrm(add(n1,n2));
+  const s0=sub(S,mul(d1,w*.25)),w0=w*1.05,wE=w*.82,wW=w*.62,Wx=add(Wr,mul(d2,-w*.15));
+  quadMesh(sleeve,add(s0,mul(n1,w0/2)),sub(s0,mul(n1,w0/2)),sub(E,mul(nE,wE/2)),add(E,mul(nE,wE/2)),0,0,1,.55,1);
+  quadMesh(sleeve,add(E,mul(nE,wE/2)),sub(E,mul(nE,wE/2)),sub(Wx,mul(n2,wW/2)),add(Wx,mul(n2,wW/2)),0,.55,1,1,1);
+}
+function garment(L){
+  const P=i=>L[i].p,v=i=>L[i].v;
+  let [lS,rS,lE,rE,lW,rW,lH,rH]=P(11)[0]<P(12)[0]?[11,12,13,14,15,16,23,24]:[12,11,14,13,16,15,24,23];
+  const Ls=P(lS),Rs=P(rS),sw=len(sub(Rs,Ls));if(sw<20)return;
+  const ac=nrm(sub(Rs,Ls)),dn=[-ac[1],ac[0]],mS=lerp(Ls,Rs,.5),k=+$('loose').value;
+  let mH,acH=ac;
+  if(v(23)>.5&&v(24)>.5){mH=lerp(P(lH),P(rH),.5);acH=nrm(sub(P(rH),P(lH)))}else mH=add(mS,mul(dn,sw*1.3));
+  const down=nrm(sub(mH,mS)),tl=len(sub(mH,mS));
+  const TL=sub(sub(Ls,mul(ac,sw*.1*k)),mul(down,tl*.05)),TR=sub(add(Rs,mul(ac,sw*.1*k)),mul(down,tl*.05));
+  const bH=add(mH,mul(down,tl*.14)),BL=sub(bH,mul(acH,sw*.5*k*1.02)),BR=add(bH,mul(acH,sw*.5*k*1.02));
+  const aw=sw*.36*k,front=i=>L[i].z<(L[11].z+L[12].z)/2-.25,armOK=(e,w)=>v(e)>.4&&v(w)>.3;
+  const arms=[[lS,lE,lW],[rS,rE,rW]].filter(([s,e,w])=>armOK(e,w));
+  arms.filter(a=>!front(a[2])).forEach(([s,e,w])=>arm(P(s),P(e),P(w),aw));
+  quadMesh(body,TL,TR,BR,BL,0,0,1,1,4,.05);
+  arms.filter(a=>front(a[2])).forEach(([s,e,w])=>arm(P(s),P(e),P(w),aw));
+}
+function skeleton(L){ctx.strokeStyle='#0f0';ctx.fillStyle='#0f0';ctx.lineWidth=2;[[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24]].forEach(([a,b])=>{ctx.beginPath();ctx.moveTo(...L[a].p);ctx.lineTo(...L[b].p);ctx.stroke()});IDS.forEach(i=>{ctx.beginPath();ctx.arc(...L[i].p,4,0,7);ctx.fill()})}
+
+// ---------- main ----------
+let pose,frames=0,fpsT=performance.now();
+async function init(){
+  $('mtxt').textContent='Model yükleniyor…';$('start').style.display='none';
+  try{
+    await camStart();
+    const fs=await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    const opt=d=>({baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',delegate:d},runningMode:'VIDEO',numPoses:1});
+    try{pose=await PoseLandmarker.createFromOptions(fs,opt('GPU'))}catch(e){console.warn('GPU olmadı, CPU deneniyor',e);pose=await PoseLandmarker.createFromOptions(await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'),opt('CPU'))}
+    $('msg').style.display='none';requestAnimationFrame(loop);
+  }catch(e){$('mtxt').textContent='Başlatılamadı: '+e.message+' — Chrome ile açıp kamera iznini ver.';$('start').style.display=''}
+}
+$('start').onclick=init;
+$('cpu').onchange=e=>{if(e.target.checked)toCPU();else location.reload()};
+let lastVT=-1,lastDet=0,detMs=0,errShown=false,switching=false;
+async function toCPU(){if(switching)return;switching=true;
+  try{pose=await PoseLandmarker.createFromOptions(await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm'),{baseOptions:{modelAssetPath:'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task',delegate:'CPU'},runningMode:'VIDEO',numPoses:1})}catch(e){console.error(e)}
+  switching=false}
+function loop(){
+  requestAnimationFrame(loop);
+  const t=performance.now();
+  if(video.currentTime!==camVT){camVT=video.currentTime;camFrames++;lastCamT=t}
+  else if(!restarting&&lastCamT&&t-lastCamT>1500){const tr=video.srcObject&&video.srcObject.getVideoTracks()[0];console.warn('kamera takıldı',tr&&tr.readyState,tr&&tr.muted);if(t-lastCamT>3000)camStart();else video.play().catch(()=>{})}
+  ctx.save();ctx.translate(W,0);ctx.scale(-1,1);ctx.drawImage(video,0,0,W,H);ctx.restore();
+  try{
+    if(!$('off').checked&&!switching&&video.currentTime!==lastVT&&t-lastDet>=Math.max(33,detMs)){lastVT=video.currentTime;lastDet=t;
+      const d0=performance.now(),r=pose.detectForVideo(video,t),lm=r.landmarks&&r.landmarks[0];detMs=performance.now()-d0;
+      if(lm&&lm[11].visibility>.5&&lm[12].visibility>.5){const L={};IDS.forEach(i=>{const x=(1-lm[i].x)*W,y=lm[i].y*H;L[i]={p:[filt[i][0].f(x,t),filt[i][1].f(y,t)],v:lm[i].visibility,z:lm[i].z}});last=L;lastT=t}
+    }
+    if(last&&t-lastT<600){garment(last);if($('dbg').checked)skeleton(last)}
+  }catch(e){console.error(e);if(!errShown){errShown=true;$('fps').textContent='Hata: '+e.message+' — CPU moduna geçiliyor';toCPU()}}
+  frames++;if(t-fpsT>1000){if(!errShown||t-fpsT>3000)$('fps').textContent=frames+' FPS · kamera '+camFrames+' kare/sn · takip '+detMs.toFixed(0)+' ms'+(last&&t-lastT<600?' · kişi var':' · kişi yok')+(restarting?' · kamera yeniden başlıyor':'');frames=0;camFrames=0;fpsT=t}
+}
+</script>
+</body>
+</html>
